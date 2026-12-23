@@ -1,6 +1,6 @@
 import { TextLink } from '@/components/ui/TextLink'
 import { createElement } from 'react';
-import { LocalNetworkGate } from '@/components/LocalNetworkGate';
+import { LocalNetworkGate } from '@/components/localNetworkGate';
 
 export default function ToolLayout({ children }: { children: React.ReactNode }) {
   return (
