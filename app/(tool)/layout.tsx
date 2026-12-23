@@ -1,5 +1,6 @@
 import { TextLink } from '@/components/ui/TextLink'
 import { createElement } from 'react';
+import { LocalNetworkGate } from '@/components/localNetworkGate';
 
 export default function ToolLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -13,6 +14,7 @@ export default function ToolLayout({ children }: { children: React.ReactNode }) 
         )}
         <span className="text-xs text-dim">p2p · encrypted · no uploads</span>
       </header>
+      <LocalNetworkGate/>
       <main className="flex-1">{children}</main>
       <footer className="mt-10 text-xs text-dim">
         files move device → device. nothing is stored.
