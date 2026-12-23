@@ -7,7 +7,7 @@ import { AsciiProgress } from '@/components/AsciiProgress';
 import { Thumb } from '@/components/Thumb';
 import { SaveBar } from '@/components/SaveBar';
 import { formatBytes } from '@/lib/format';
-import { ICE_SERVERS } from '@/lib/ice';
+import { ICE_SERVERS, getIceServers, hasRelay } from '@/lib/ice';
 import { traceConnection } from '@/lib/diagnostics';
 import { BLOCK, parseMsg, sendMsg, type FileMeta, type Msg, type Want } from '@/lib/protocol';
 import { concat, sha256Hex } from '@/lib/hash';
@@ -21,10 +21,10 @@ type Got = { id: string; file: File; url: string };
 type Block = { offset: number; size: number; hash: string };
 type Cur = { meta: FileMeta; next: number; block: Block | null; parts: ArrayBuffer[]; got: number; bad: boolean };
 
-const OPEN_TIMEOUT = 12000; // give up on a dial that never opens
+const OPEN_TIMEOUT = 18000; // relayed (TURN) connections on mobile data can take >12s to open
 const PING_EVERY = 5000;    // when nothing has arrived for this long, ask the sender
 const PROBE_WAIT = 4000;    // after returning to the tab, how long to wait for any reply
-const STALL_AFTER = 20000;  // no data at all for this long → reconnect
+const STALL_AFTER = 30000;  // no data at all for this long → reconnect (a busy relay can pause ~20s)
 const LITE_AFTER = 12;      // above this many received files, use light video tiles
 
 const statusText: Record<Phase, string> = {
@@ -62,11 +62,13 @@ export default function DownloadPage() {
     let peer: Peer | undefined;
     let conn: DataConnection | undefined;
     let sink: Sink | undefined;
+    let iceServers: RTCIceServer[] = ICE_SERVERS;
     let peerGen = 0; // events from older peers are ignored
     let connGen = 0; // events from older connections are ignored
     let retry: ReturnType<typeof setTimeout> | undefined;
     let openTimer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
+    let failures = 0; // consecutive failures since the last successful open (attempt resets on visibility)
     let forceFresh = false; // next attempt must register a new peer
     let lastRx = 0;
     let lastPing = 0;
@@ -91,7 +93,12 @@ export default function DownloadPage() {
     };
     const persist = () => saveReceiverDrop(slug, { manifest: files, verified: [...verified], started: wantsStart });
     const send = (msg: Msg) => {
-      if (conn?.open) sendMsg(conn.dataChannel, msg);
+      if (!conn?.open) return;
+      try {
+        sendMsg(conn.dataChannel, msg);
+      } catch {
+        // channel closing; the close handler reconnects
+      }
     };
 
     const refresh = (force = false) => {
@@ -127,6 +134,9 @@ export default function DownloadPage() {
           await addReceived(f);
         }
       }
+      // The sender may have changed its file list: drop tiles that are no longer part of this drop.
+      const ids = new Set(files.map((f) => f.id));
+      setReceived((r) => (r.every((x) => ids.has(x.id)) ? r : r.filter((x) => ids.has(x.id))));
     }
 
     // Is there room on this device for what's still missing?
@@ -262,7 +272,12 @@ export default function DownloadPage() {
           cur = null;
           if (!c) return;
           q(async () => {
-            await sink!.close();
+            try {
+              await sink!.close();
+            } catch (e) {
+              c.bad = true; // disk write failed: retry this file instead of stalling the queue
+              log(`${c.meta.name}: could not save (${(e as Error).message}) · will retry`, 'err');
+            }
             if (!c.bad && haveBytes[c.meta.id] === c.meta.size) {
               verified.add(c.meta.id);
               persist();
@@ -342,8 +357,15 @@ export default function DownloadPage() {
       dropPeer();
       const my = peerGen;
       const live = () => !disposed && my === peerGen;
-      const p = new peerMod!.Peer({ config: { iceServers: ICE_SERVERS } });
+      const p = new peerMod!.Peer({
+        config: { iceServers, iceCandidatePoolSize: 4 },
+        pingInterval: 4000, // keep the broker socket alive behind aggressive mobile NATs
+      });
       peer = p;
+      // Refresh relay credentials in the background for the next attempt (cached for an hour).
+      getIceServers().then((s) => {
+        iceServers = s;
+      });
 
       p.on('open', () => {
         if (live()) dial();
@@ -382,6 +404,7 @@ export default function DownloadPage() {
 
       if (attempt === 0) log(`dialing ${slug}…`);
       const c = peer!.connect(slug, { reliable: true, serialization: 'raw', metadata: { client: clientId() } });
+      if (!c) return fail('could not start a connection', { fresh: true }); // peer died between checks
       conn = c;
       traceConnection(c, glog);
 
@@ -395,6 +418,7 @@ export default function DownloadPage() {
         c.dataChannel.binaryType = 'arraybuffer';
         lastRx = Date.now();
         attempt = 0;
+        failures = 0;
         rounds = 0;
         const ph = phaseRef.current;
         if (ph === 'reconnecting' || ph === 'waiting') log('reconnected · resuming', 'ok');
@@ -423,11 +447,15 @@ export default function DownloadPage() {
       dropConn();
       refresh(true);
       attempt++;
+      failures++;
       if (opts.fresh || (!opts.offline && attempt >= 3)) forceFresh = true;
 
       const next: Phase = opts.offline ? 'waiting' : 'reconnecting';
       if (phaseRef.current !== next) {
         log(opts.offline ? 'sender is offline · will keep checking' : `${reason} · reconnecting, progress is saved`, 'warn');
+      }
+      if (failures === 3 && !opts.offline && !hasRelay(iceServers)) {
+        log('can\'t reach the sender directly · put both phones on the same Wi-Fi, or one on the other\'s hotspot', 'warn');
       }
       go(next);
 
@@ -516,8 +544,14 @@ export default function DownloadPage() {
       }
       setStarted(wantsStart);
 
-      peerMod = await import('peerjs');
+      const [mod, servers] = await Promise.all([import('peerjs'), getIceServers()]);
+      peerMod = mod;
+      iceServers = servers;
       if (disposed || phaseRef.current === 'done') return;
+      log(
+        hasRelay(iceServers) ? 'relay (TURN) available · works across mobile data and strict Wi-Fi' : 'no relay configured · direct connections only',
+        hasRelay(iceServers) ? 'ok' : 'warn'
+      );
       go('connecting');
       connectNow();
     })();
