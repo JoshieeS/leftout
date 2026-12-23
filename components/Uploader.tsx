@@ -10,8 +10,8 @@ import { formatBytes } from '@/lib/format';
 import { ICE_SERVERS } from '@/lib/ice';
 import { makeSlug } from '@/lib/slug';
 import { traceConnection } from '@/lib/diagnostics';
-import { fileId, parseMsg, pickChunkSize, typeOf, type FileMeta, type Want } from '@/lib/protocol';
-import { sendCtl, sendFiles } from '@/lib/send';
+import { fileId, parseMsg, pickChunkSize, sendMsg, typeOf, type FileMeta, type Want } from '@/lib/protocol';
+import { sendFiles } from '@/lib/send';
 import {
   clearSenderSession,
   loadSenderSession,
@@ -26,7 +26,6 @@ type Lvl = 'info' | 'ok' | 'warn' | 'err';
 const keyOf = (f: File) => `${f.name}-${f.size}-${f.lastModified}`;
 const DAY = 24 * 60 * 60 * 1000;
 const RECLAIM_MS = 60000; // how long to keep trying to get the old link back
-const OPEN_TIMEOUT_MS = 20000; // a receiver that can't open a channel in 20s is stuck on ICE
 
 type Phase = 'idle' | 'starting' | 'hosting';
 type PeerInfo = {
@@ -85,7 +84,7 @@ export function Uploader() {
 
   // Record whether this receiver still needs files. Returns true if it has everything.
   const track = (key: string, verified: Set<string>) => {
-    const all = manifestRef.current.length > 0 && manifestRef.current.every((f) => verified.has(f.id));
+    const all = verified.size >= manifestRef.current.length;
     if (all) {
       pendingRef.current.delete(key);
       doneRef.current.add(key);
@@ -114,7 +113,6 @@ export function Uploader() {
 
   // ---------- hosting ----------
   async function start() {
-    if (phase !== 'idle') return; // double-tap guard
     const tagged = withIds(files);
     filesRef.current = new Map(tagged.map((t) => [t.id, t.file]));
     manifestRef.current = tagged.map((t) => ({
@@ -125,7 +123,6 @@ export function Uploader() {
     }));
     pendingRef.current.clear();
     doneRef.current.clear();
-    verifiedRef.current.clear();
 
     const my = ++hostGen.current;
     const alive = () => hostGen.current === my;
@@ -137,24 +134,15 @@ export function Uploader() {
 
     setPhase('starting');
     log('requesting peer id…');
-    const [mod, iceServers] = await Promise.all([import('peerjs'), getIceServers()]);
+    const mod = await import('peerjs');
     if (!alive()) return;
-    log(
-      hasRelay(iceServers)
-        ? 'relay (TURN) available · works across mobile data and strict Wi-Fi'
-        : 'no relay configured · if it fails on mobile data, put both phones on the same Wi-Fi or hotspot',
-      hasRelay(iceServers) ? 'ok' : 'warn'
-    );
 
     let deadline = Date.now() + RECLAIM_MS;
     let waitLogged = false;
 
     const open = (slug: string | null) => {
       if (!alive()) return;
-      const peer = new mod.Peer(slug ?? makeSlug(), {
-        config: { iceServers },
-        pingInterval: 4000,
-      });
+      const peer = new mod.Peer(slug ?? makeSlug(), { config: { iceServers: ICE_SERVERS } });
 
       peer.on('open', (id) => {
         if (!alive()) return peer.destroy();
@@ -206,13 +194,6 @@ export function Uploader() {
           return;
         }
         if (err.type === 'peer-unavailable') return; // not relevant for the sender
-        // Before the first 'open' a failure would leave the UI stuck on "opening channel".
-        if (!peerRef.current && !peer.open) {
-          peer.destroy();
-          log(`signaling: ${err.type} · retrying`, 'warn');
-          setTimeout(() => open(slug), 2000);
-          return;
-        }
         log(`signaling: ${err.type}`, 'warn');
       });
     };
@@ -238,33 +219,22 @@ export function Uploader() {
     };
     let busy = false;
     let queued: Want[] | null = null;
-    let abort: AbortController | null = null;
 
     update(key, { state: 'connecting', verified: verified.size });
     clog(prev ? `${who} reconnecting…` : `${who} connecting…`);
     traceConnection(conn, clog);
 
-    const openTimer = setTimeout(() => {
-      if (!conn.open && current()) {
-        clog(`${who} couldn't open a direct channel · different networks without a relay? closing so they can retry`, 'warn');
-        conn.close();
-      }
-    }, OPEN_TIMEOUT_MS);
-
     conn.on('open', () => {
-      clearTimeout(openTimer);
       if (!current()) return;
       conn.dataChannel.binaryType = 'arraybuffer';
       const all = track(key, verified);
       update(key, { state: all ? 'done' : 'connected' });
-      sendCtl(conn.dataChannel, { kind: 'manifest', files: manifestRef.current })
-        .then(() => clog(`manifest sent to ${who} (${manifestRef.current.length} files)`, 'ok'))
-        .catch((e) => clog(`could not send manifest to ${who}: ${(e as Error).message}`, 'warn'));
+      sendMsg(conn.dataChannel, { kind: 'manifest', files: manifestRef.current });
+      clog(`manifest sent to ${who} (${manifestRef.current.length} files)`, 'ok');
     });
 
     async function run(want: Want[]) {
       busy = true;
-      abort = new AbortController();
       const sizes = new Map(manifestRef.current.map((f) => [f.id, f.size]));
       const total = want.reduce((s, w) => s + (sizes.get(w.id) ?? 0), 0);
       const already = want.reduce((s, w) => s + w.offset, 0);
@@ -273,8 +243,8 @@ export function Uploader() {
       const chunk = pickChunkSize(conn.peerConnection);
       clog(
         `sending ${want.length} file${want.length === 1 ? '' : 's'} to ${who}` +
-        (already ? ` · resuming, ${formatBytes(already)} already there` : '') +
-        ` · chunk ${chunk / 1024} KB`
+          (already ? ` · resuming, ${formatBytes(already)} already there` : '') +
+          ` · chunk ${chunk / 1024} KB`
       );
 
       const t0 = performance.now();
@@ -292,22 +262,20 @@ export function Uploader() {
             }
           },
           chunk,
-          clog,
-          abort.signal
+          clog
         );
         const secs = Math.max((performance.now() - t0) / 1000, 0.001);
         clog(`sent ${formatBytes(stats.bytes)} to ${who} in ${secs.toFixed(1)}s · avg ${formatBytes(stats.bytes / secs)}/s`, 'ok');
-        if (current()) update(key, { sent: total, state: track(key, verified) ? 'done' : 'connected' });
+        if (current()) {
+          update(key, { sent: total, state: verified.size >= manifestRef.current.length ? 'done' : 'connected' });
+        }
       } catch (err) {
-        if ((err as Error).name === 'AbortError') {
-          // receiver asked again with fresh offsets; the queued request takes over
-        } else if (current()) {
+        if (current()) {
           update(key, { state: 'offline' });
           log(`transfer to ${who} paused: ${(err as Error).message} · resumes when they reconnect`, 'warn');
         }
       } finally {
         busy = false;
-        abort = null;
         if (queued && conn.open && current()) {
           const w = queued;
           queued = null;
@@ -322,7 +290,7 @@ export function Uploader() {
       if (!msg) return;
 
       if (msg.kind === 'ping') {
-        if (conn.open) sendCtl(conn.dataChannel, { kind: 'pong' }).catch(() => { });
+        if (conn.open) sendMsg(conn.dataChannel, { kind: 'pong' });
         return;
       }
 
@@ -337,18 +305,13 @@ export function Uploader() {
 
       if (msg.kind !== 'start') return;
       if (busy) {
-        // A new 'start' carries the receiver's latest offsets. Finishing the old run first
-        // would resend data it already has, so stop it and restart from the new offsets.
         queued = msg.want;
-        abort?.abort();
         return;
       }
       run(msg.want);
     });
 
     conn.on('close', () => {
-      clearTimeout(openTimer);
-      abort?.abort();
       if (!current()) return; // replaced by a newer connection from the same phone
       connsRef.current.delete(key);
       setPeers((prev) => {
@@ -391,10 +354,7 @@ export function Uploader() {
 
   useEffect(() => {
     if (phase !== 'hosting') return;
-    const warn = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = ''; // required by Safari/older Chrome to show the prompt
-    };
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [phase]);
@@ -418,12 +378,10 @@ export function Uploader() {
     };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('online', heal);
-    window.addEventListener('pageshow', heal); // iOS back/forward cache restore
     const timer = setInterval(heal, 5000);
     return () => {
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('online', heal);
-      window.removeEventListener('pageshow', heal);
       clearInterval(timer);
     };
   }, [phase]);
@@ -515,13 +473,9 @@ export function Uploader() {
                 <button
                   type="button"
                   onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(link);
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
-                    } catch {
-                      log('clipboard blocked · long-press the link to copy it', 'warn');
-                    }
+                    await navigator.clipboard.writeText(link);
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1500);
                   }}
                   className="border border-line px-3 py-1 text-xs hover:border-dim"
                 >
