@@ -7,7 +7,7 @@ import { AsciiProgress } from '@/components/AsciiProgress';
 import { Thumb } from '@/components/Thumb';
 import { SaveBar } from '@/components/SaveBar';
 import { formatBytes } from '@/lib/format';
-import { ICE_SERVERS, getIceServers, hasRelay } from '@/lib/ice';
+import { ICE_SERVERS } from '@/lib/ice';
 import { traceConnection } from '@/lib/diagnostics';
 import { BLOCK, parseMsg, sendMsg, type FileMeta, type Msg, type Want } from '@/lib/protocol';
 import { concat, sha256Hex } from '@/lib/hash';

@@ -7,7 +7,7 @@ import { FileList } from './FileList';
 import { Terminal, useLog } from '../lib/Terminal';
 import { AsciiProgress } from './AsciiProgress';
 import { formatBytes } from '@/lib/format';
-import { getIceServers, hasRelay } from '@/lib/ice';
+import { ICE_SERVERS } from '@/lib/ice';
 import { makeSlug } from '@/lib/slug';
 import { traceConnection } from '@/lib/diagnostics';
 import { fileId, parseMsg, pickChunkSize, typeOf, type FileMeta, type Want } from '@/lib/protocol';
