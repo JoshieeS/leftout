@@ -28,9 +28,20 @@ export function Terminal({ lines }: { lines: Line[] }) {
   async function copy() {
     const header = `transmit log · ${navigator.userAgent}\n`;
     const text = header + lines.map((l) => `${l.t} [${l.level}] ${l.msg}`).join('\n');
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // clipboard blocked (http, or iOS without a recent tap): select the log so it can be copied by hand
+      const sel = window.getSelection();
+      if (box.current && sel) {
+        const range = document.createRange();
+        range.selectNodeContents(box.current);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
   }
 
   return (
@@ -40,7 +51,7 @@ export function Terminal({ lines }: { lines: Line[] }) {
         <i className="size-2 rounded-full bg-line" />
         <i className="size-2 rounded-full bg-line" />
         <span className="ml-2 text-xs text-dim">connection log</span>
-        <button onClick={copy} className="ml-auto text-xs text-dim hover:text-accent">
+        <button type="button" onClick={copy} className="ml-auto text-xs text-dim hover:text-accent">
           {copied ? 'copied ✓' : 'copy'}
         </button>
       </div>

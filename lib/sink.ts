@@ -1,6 +1,7 @@
 import { forgetStaleDrops, loadReceiverDrop } from './dropstore';
 
 const DAY = 24 * 60 * 60 * 1000;
+const INIT_TIMEOUT_MS = 10000; // older iPhones can take >3s to spin up the worker + OPFS
 
 export type Sink = {
   kind: 'disk' | 'memory';
@@ -39,31 +40,50 @@ async function sweep(keep: string) {
   }
 }
 
+type Reply = { op?: string; ok?: boolean; message?: string; sizes?: Record<string, number> };
+
 async function diskSink(slug: string, onError: (msg: string) => void): Promise<Sink | null> {
   if (typeof Worker === 'undefined' || !navigator.storage?.getDirectory) return null;
 
   const dirName = `drop-${slug}`;
-  const worker = new Worker('/sink-worker.js');
-  const waiters: ((reply: any) => void)[] = [];
+  let worker: Worker;
+  try {
+    worker = new Worker('/sink-worker.js');
+  } catch {
+    return null;
+  }
+  const waiters: ((reply: Reply) => void)[] = [];
   let lastError = '';
+  let dead = false;
 
-  worker.onmessage = (e) => {
+  const failAll = (message: string) => {
+    dead = true;
+    onError(message);
+    while (waiters.length) waiters.shift()!({ ok: false, message });
+  };
+
+  worker.onmessage = (e: MessageEvent<Reply>) => {
     if (e.data.op === 'error') {
-      if (e.data.message !== lastError) onError(e.data.message); // don't repeat the same error
-      lastError = e.data.message;
+      if (e.data.message !== lastError) onError(e.data.message ?? 'write failed'); // don't repeat the same error
+      lastError = e.data.message ?? '';
       return;
     }
     waiters.shift()?.(e.data);
   };
+  // A crashed worker used to leave every pending ask() hanging forever.
+  worker.onerror = (e) => failAll(`storage worker crashed: ${e.message || 'unknown error'}`);
 
   const ask = (msg: object) =>
-    new Promise<any>((resolve) => {
+    new Promise<Reply>((resolve) => {
+      if (dead) return resolve({ ok: false, message: 'storage worker is not running' });
       waiters.push(resolve);
       worker.postMessage(msg);
     });
 
-  const timeout = new Promise<any>((r) => setTimeout(() => r({ ok: false }), 3000));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<Reply>((r) => (timer = setTimeout(() => r({ ok: false }), INIT_TIMEOUT_MS)));
   const ready = await Promise.race([ask({ op: 'init', dir: dirName }), timeout]);
+  clearTimeout(timer);
   if (!ready.ok) {
     worker.terminate();
     return null;
@@ -83,7 +103,7 @@ async function diskSink(slug: string, onError: (msg: string) => void): Promise<S
     },
     async close() {
       const reply = await ask({ op: 'close' });
-      if (!reply.ok && reply.message) throw new Error(reply.message);
+      if (!reply.ok) throw new Error(reply.message || 'could not finish writing the file');
     },
     async getFile(id, name, type) {
       try {
@@ -96,6 +116,7 @@ async function diskSink(slug: string, onError: (msg: string) => void): Promise<S
       }
     },
     dispose() {
+      dead = true;
       worker.terminate();
     },
   };
@@ -113,12 +134,14 @@ function memorySink(): Sink {
       return Object.fromEntries(ids.map((id) => [id, size(id)]));
     },
     open(id, offset) {
+      // Keep exactly `offset` bytes (the old version could keep fewer, and the next write landed in the wrong place).
       const kept: ArrayBuffer[] = [];
       let n = 0;
       for (const b of store.get(id) ?? []) {
-        if (n + b.byteLength > offset) break;
-        kept.push(b);
-        n += b.byteLength;
+        if (n >= offset) break;
+        const take = Math.min(b.byteLength, offset - n);
+        kept.push(take === b.byteLength ? b : b.slice(0, take));
+        n += take;
       }
       store.set(id, kept);
       current = id;
