@@ -152,8 +152,8 @@ export function Uploader() {
     const open = (slug: string | null) => {
       if (!alive()) return;
       const peer = new mod.Peer(slug ?? makeSlug(), {
-        config: { iceServers, iceCandidatePoolSize: 4 },
-        pingInterval: 4000, // keep the broker socket alive behind aggressive mobile NATs
+        config: { iceServers },
+        pingInterval: 4000,
       });
 
       peer.on('open', (id) => {
@@ -273,8 +273,8 @@ export function Uploader() {
       const chunk = pickChunkSize(conn.peerConnection);
       clog(
         `sending ${want.length} file${want.length === 1 ? '' : 's'} to ${who}` +
-          (already ? ` · resuming, ${formatBytes(already)} already there` : '') +
-          ` · chunk ${chunk / 1024} KB`
+        (already ? ` · resuming, ${formatBytes(already)} already there` : '') +
+        ` · chunk ${chunk / 1024} KB`
       );
 
       const t0 = performance.now();
@@ -322,7 +322,7 @@ export function Uploader() {
       if (!msg) return;
 
       if (msg.kind === 'ping') {
-        if (conn.open) sendCtl(conn.dataChannel, { kind: 'pong' }).catch(() => {});
+        if (conn.open) sendCtl(conn.dataChannel, { kind: 'pong' }).catch(() => { });
         return;
       }
 

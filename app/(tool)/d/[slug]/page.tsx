@@ -49,7 +49,7 @@ export default function DownloadPage() {
   const [started, setStarted] = useState(false);
   const [space, setSpace] = useState<{ free: number; need: number } | null>(null);
   const phaseRef = useRef<Phase>('loading');
-  const startRef = useRef<() => void>(() => {});
+  const startRef = useRef<() => void>(() => { });
 
   const go = useCallback((p: Phase) => {
     phaseRef.current = p;
@@ -232,7 +232,7 @@ export default function DownloadPage() {
             const total = files.reduce((s, f) => s + f.size, 0);
             log(
               `manifest: ${files.length} files, ${formatBytes(total)}` +
-                (verified.size ? ` · ${verified.size} already here` : ''),
+              (verified.size ? ` · ${verified.size} already here` : ''),
               'ok'
             );
             verified.forEach((id) => send({ kind: 'received', id }));
@@ -327,7 +327,7 @@ export default function DownloadPage() {
       conn = undefined;
       try {
         old?.close();
-      } catch {}
+      } catch { }
     }
 
     function dropPeer() {
@@ -337,7 +337,7 @@ export default function DownloadPage() {
       peer = undefined;
       try {
         old?.destroy();
-      } catch {}
+      } catch { }
     }
 
     // Single entry point for every (re)connect. Only one attempt runs at a time.
@@ -358,8 +358,8 @@ export default function DownloadPage() {
       const my = peerGen;
       const live = () => !disposed && my === peerGen;
       const p = new peerMod!.Peer({
-        config: { iceServers, iceCandidatePoolSize: 4 },
-        pingInterval: 4000, // keep the broker socket alive behind aggressive mobile NATs
+        config: { iceServers },
+        pingInterval: 4000,
       });
       peer = p;
       // Refresh relay credentials in the background for the next attempt (cached for an hour).
@@ -376,7 +376,7 @@ export default function DownloadPage() {
         if (conn?.open) {
           try {
             p.reconnect(); // the transfer keeps going; just re-register quietly
-          } catch {}
+          } catch { }
         } else {
           fail('lost signaling server', { fresh: true });
         }
