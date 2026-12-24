@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">leftout</string>
+    <string name="title_activity_main">leftout</string>
+    <string name="package_name">com.joshiees.leftout</string>
+    <string name="custom_url_scheme">com.joshiees.leftout</string>
+</resources>
