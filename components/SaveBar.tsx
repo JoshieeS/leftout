@@ -1,8 +1,18 @@
 'use client';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { formatBytes } from '@/lib/format';
 import { loadSaved, markSaved } from '@/lib/dropstore';
-import { downloadAll, isAndroid, isIOS, isMedia, makeShareBatches, withMediaType } from '@/lib/saveToDevice';
+import {
+  bestSaveMode,
+  downloadAll,
+  isAndroid,
+  isMedia,
+  makeShareBatches,
+  saveAllNative,
+  saveToFolder,
+  withMediaType,
+  type SaveMode,
+} from '@/lib/saveToDevice';
 
 type Item = { id: string; file: File; url: string };
 
@@ -12,27 +22,34 @@ export function SaveBar({ items, slug, ready }: { items: Item[]; slug: string; r
   const [progress, setProgress] = useState(0);
   const [early, setEarly] = useState(false); // user chose to save before the transfer finished
   const [error, setError] = useState('');
+  const [savedRounds, setSavedRounds] = useState(0);
+  const [mode, setMode] = useState<SaveMode>('download');
 
-  const ios = isIOS();
+  // Detect on the client only (avoids hydration mismatch).
+  useEffect(() => setMode(bestSaveMode()), []);
+
   const pending = useMemo(
     () => items.filter((i) => !saved.has(i.id)).map((i) => ({ ...i, file: withMediaType(i.file) })),
     [items, saved]
   );
 
-  // Photos/videos first (→ "Save N Items" to Photos), documents separately (→ Files).
+  // iOS web: photos/videos first (→ Photos), documents separately (→ Files), in small rounds.
   const batches = useMemo(() => {
-    if (!ios) return [];
+    if (mode !== 'share') return [];
     const media = pending.filter((i) => isMedia(i.file));
     const docs = pending.filter((i) => !isMedia(i.file));
     return [...makeShareBatches(media), ...makeShareBatches(docs)];
-  }, [ios, pending]);
+  }, [mode, pending]);
   const next = batches[0] ?? [];
 
   const mark = (ids: string[]) => {
-    const n = new Set(saved);
-    ids.forEach((id) => n.add(id));
-    setSaved(n);
-    markSaved(slug, n);
+    if (!ids.length) return;
+    setSaved((prev) => {
+      const n = new Set(prev);
+      ids.forEach((id) => n.add(id));
+      markSaved(slug, n);
+      return n;
+    });
   };
 
   async function share() {
@@ -41,33 +58,61 @@ export function SaveBar({ items, slug, ready }: { items: Item[]; slug: string; r
       // Must be the first await: iOS only allows the share sheet straight after a tap.
       await navigator.share({ files: next.map((i) => i.file) });
       mark(next.map((i) => i.id));
+      setSavedRounds((n) => n + 1);
     } catch (e) {
       const name = (e as Error).name;
       if (name === 'AbortError') return; // user closed the sheet
-      if (name === 'NotAllowedError') setError('iOS blocked the sheet · tap the button again');
-      else setError(`share sheet failed (${name}) · tap again, or tap a file below to save it alone`);
+      if (name === 'NotAllowedError') setError('iPhone blocked the save screen. Tap the button again.');
+      else setError(`Saving failed (${name}). Tap again, or tap a single file below to save it alone.`);
     }
   }
 
-  async function downloadEverything() {
+  async function run() {
+    setError('');
     setBusy(true);
     setProgress(0);
-    await downloadAll(pending, setProgress);
-    mark(pending.map((i) => i.id));
-    setBusy(false);
+    try {
+      if (mode === 'native') {
+        const { saved: ok, failed } = await saveAllNative(pending, setProgress);
+        mark(ok);
+        if (failed.length) setError(`${failed.length} item(s) could not be saved. Tap Save again to retry.`);
+      } else if (mode === 'folder') {
+        const ok = await saveToFolder(pending, setProgress);
+        mark(ok);
+      } else {
+        await downloadAll(pending, setProgress);
+        mark(pending.map((i) => i.id));
+      }
+    } catch (e) {
+      const name = (e as Error).name;
+      if (name === 'AbortError') return; // closed the folder picker
+      if (mode === 'folder') {
+        // Fall back to normal downloads if folder access was refused.
+        setError('Could not use that folder. Downloading instead…');
+        await downloadAll(pending, setProgress);
+        mark(pending.map((i) => i.id));
+      } else setError(`Saving failed (${name}). Please try again.`);
+    } finally {
+      setBusy(false);
+    }
   }
 
   if (items.length === 0) return null;
   if (pending.length === 0) {
-    return <div className="text-xs text-accent">✓ all {items.length} saved{ios ? ' to Photos' : ''}</div>;
+    const where = mode === 'native' || mode === 'share' ? ' to Photos' : '';
+    return (
+      <div role="status" className="text-sm text-accent">
+        ✓ All {items.length} saved{where}
+      </div>
+    );
   }
 
   if (!ready && !early) {
     return (
-      <div className="flex items-center justify-between gap-3 text-xs text-dim">
-        <span>save unlocks when everything has arrived</span>
-        <button type="button" onClick={() => setEarly(true)} className="shrink-0 text-accent hover:underline">
-          save {pending.length} now
+      <div className="flex items-center justify-between gap-3 text-sm text-dim">
+        <span>Saving unlocks when everything has arrived</span>
+        <button type="button" onClick={() => setEarly(true)} className="shrink-0 py-2 text-accent hover:underline">
+          Save {pending.length} now
         </button>
       </div>
     );
@@ -75,35 +120,44 @@ export function SaveBar({ items, slug, ready }: { items: Item[]; slug: string; r
 
   const nextMedia = next.length > 0 && next.every((i) => isMedia(i.file));
   const size = next.reduce((s, i) => s + i.file.size, 0);
-  const useShare = ios && next.length > 0;
+  const totalRounds = savedRounds + batches.length;
+  const btn = 'w-full bg-accent px-4 py-4 text-base font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40';
+
+  const label =
+    mode === 'native'
+      ? 'Save all to Photos'
+      : mode === 'folder'
+        ? 'Save all to a folder'
+        : isAndroid()
+          ? 'Save all to Gallery'
+          : 'Download all';
 
   return (
     <div className="space-y-2 rounded border border-line bg-panel p-3">
-      {useShare ? (
-        <button type="button" onClick={share} className="w-full bg-accent px-4 py-3 text-bg transition-opacity hover:opacity-90">
-          {nextMedia ? 'save to photos' : 'save files'} · {next.length} item{next.length === 1 ? '' : 's'} ({formatBytes(size)})
-          {batches.length > 1 && ` · batch 1 of ${batches.length}`}
+      {mode === 'share' && next.length > 0 ? (
+        <button type="button" onClick={share} className={btn}>
+          {nextMedia ? 'Save to Photos' : 'Save files'} · {next.length} item{next.length === 1 ? '' : 's'} ({formatBytes(size)})
+          {totalRounds > 1 && ` · round ${savedRounds + 1} of ${totalRounds}`}
         </button>
       ) : (
-        <button
-          type="button"
-          disabled={busy}
-          onClick={downloadEverything}
-          className="w-full bg-accent px-4 py-3 text-bg transition-opacity hover:opacity-90 disabled:opacity-40"
-        >
-          {busy ? `saving ${progress}/${pending.length}…` : `save all to gallery (${pending.length})`}
+        <button type="button" disabled={busy} onClick={run} className={btn}>
+          {busy ? `Saving ${progress} of ${pending.length}…` : `${label} (${pending.length})`}
         </button>
       )}
-      <div className="text-xs text-dim">
-        {useShare
+      <div className="text-sm text-dim" aria-live="polite">
+        {mode === 'share'
           ? nextMedia
-            ? `in the sheet, tap “Save ${next.length === 1 ? (next[0].file.type.startsWith('video/') ? 'Video' : 'Image') : `${next.length} Items`}” – they go straight into Photos`
-            : 'these aren’t photos or videos, so they go to the Files app'
-          : isAndroid()
-            ? 'if Chrome asks, tap “Allow” for multiple downloads · they appear in Gallery / Google Photos → Download'
-            : 'files go to your downloads folder'}
+            ? `In the next screen, tap “Save ${next.length === 1 ? (next[0].file.type.startsWith('video/') ? 'Video' : 'Image') : `${next.length} Items`}”.${batches.length > 1 ? ' Then tap this button again for the next round.' : ''}`
+            : 'These aren’t photos or videos, so they go to the Files app.'
+          : mode === 'native'
+            ? 'Everything goes straight into your photo library.'
+            : mode === 'folder'
+              ? 'Pick a folder once – every file is saved there.'
+              : isAndroid()
+                ? 'If Chrome asks, tap “Allow” for multiple downloads. They appear in Gallery → Download.'
+                : 'Files go to your Downloads folder.'}
       </div>
-      {error && <div className="text-xs text-err">{error}</div>}
+      {error && <div role="alert" className="text-sm text-err">{error}</div>}
     </div>
   );
 }
