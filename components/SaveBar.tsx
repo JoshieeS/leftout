@@ -16,6 +16,8 @@ import {
 
 type Item = { id: string; file: File; url: string };
 
+const BIG_FILE = 400 * 1024 * 1024;
+
 export function SaveBar({ items, slug, ready }: { items: Item[]; slug: string; ready: boolean }) {
   const [saved, setSaved] = useState<Set<string>>(() => loadSaved(slug));
   const [busy, setBusy] = useState(false);
@@ -65,6 +67,19 @@ export function SaveBar({ items, slug, ready }: { items: Item[]; slug: string; r
       if (name === 'NotAllowedError') setError('iPhone blocked the save screen. Tap the button again.');
       else setError(`Saving failed (${name}). Tap again, or tap a single file below to save it alone.`);
     }
+  }
+
+  function downloadBig() {
+    const it = next[0];
+    const a = document.createElement('a');
+    a.href = it.url;
+    a.download = it.file.name;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    mark([it.id]);
+    setSavedRounds((n) => n + 1);
   }
 
   async function run() {
@@ -121,6 +136,7 @@ export function SaveBar({ items, slug, ready }: { items: Item[]; slug: string; r
   const nextMedia = next.length > 0 && next.every((i) => isMedia(i.file));
   const size = next.reduce((s, i) => s + i.file.size, 0);
   const totalRounds = savedRounds + batches.length;
+  const bigOne = mode === 'share' && next.length === 1 && next[0].file.size > BIG_FILE;
   const btn = 'w-full bg-accent px-4 py-4 text-base font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40';
 
   const label =
@@ -134,16 +150,22 @@ export function SaveBar({ items, slug, ready }: { items: Item[]; slug: string; r
 
   return (
     <div className="space-y-2 rounded border border-line bg-panel p-3">
-      {mode === 'share' && next.length > 0 ? (
-        <button type="button" onClick={share} className={btn}>
-          {nextMedia ? 'Save to Photos' : 'Save files'} · {next.length} item{next.length === 1 ? '' : 's'} ({formatBytes(size)})
-          {totalRounds > 1 && ` · round ${savedRounds + 1} of ${totalRounds}`}
-        </button>
-      ) : (
-        <button type="button" disabled={busy} onClick={run} className={btn}>
-          {busy ? `Saving ${progress} of ${pending.length}…` : `${label} (${pending.length})`}
-        </button>
-      )}
+      {bigOne ? (
+        <div className="space-y-2">
+          <button type="button" onClick={downloadBig} className={btn}>
+            Download big video ({formatBytes(size)})
+            {totalRounds > 1 && ` · round ${savedRounds + 1} of ${totalRounds}`}
+          </button>
+          <ol className="list-decimal space-y-1 pl-5 text-sm text-dim">
+            <li>Tap <b>Download</b> if Safari asks.</li>
+            <li>Open the <b>Files</b> app → <b>Downloads</b>.</li>
+            <li>Tap the video → <b>Share</b> → <b>Save Video</b>. It's now in Photos.</li>
+          </ol>
+          <button type="button" onClick={share} className="w-full py-2 text-sm text-accent hover:underline">
+            Try saving straight to Photos instead
+          </button>
+        </div>
+      ) : mode === 'share' && next.length > 0 ? (
       <div className="text-sm text-dim" aria-live="polite">
         {mode === 'share'
           ? nextMedia
